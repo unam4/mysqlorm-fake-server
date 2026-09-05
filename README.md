@@ -5,7 +5,7 @@ MySQL JDBC ORM 反序列化利用工具 — 恶意 MySQL 服务端
 
 ## 工具定位
 
-本工具专门针对 **MySQL Connector/J 8.0.20 ~ 8.1.x** 版本，利用 ORM 框架（MyBatis、Hibernate、Spring JDBC 等）执行查询时自动调用 `rs.getObject()` 的特性，结合 `autoDeserialize=true` 配置触发 Java 反序列化漏洞实现 RCE。
+本工具专门针对 **MySQL Connector/J 8.0.20 ~ 8.1.x** 版本，利用 ORM 框架（MyBatis、Hibernate、Spring JDBC 等）执行查询时调用 `rs.getObject()` 的特性，结合 `autoDeserialize=true` 配置触发 Java 反序列化漏洞实现 RCE。
 
 与传统 FakeMySQLServer（依赖 interceptor 参数连接即触发）不同，本工具模拟完整的 MySQL 协议交互，在 ORM 业务查询阶段注入恶意 BLOB 数据，**无需目标配置任何 interceptor 参数**，仅需 `autoDeserialize=true` 即可利用。
 
@@ -25,7 +25,7 @@ MySQL Connector/J 在 `autoDeserialize=true` 时，对 BLOB 列调用 `rs.getObj
 ### 漏洞调用链
 
 ```
-ORM框架执行SQL查询（MyBatis/Hibernate/Spring JDBC）
+ORM框架执行SQL查询（MyBatis/Hibernate/Spring JDBC/jDBI）
 → ResultSet.getObject(columnIndex)
   → ResultSetImpl.getObject() [MySQL Connector/J 8.0.20~8.1.x]
     → 检测 BLOB 列 + autoDeserialize=true + 数据以 0xACED 开头
@@ -45,12 +45,16 @@ ORM框架执行SQL查询（MyBatis/Hibernate/Spring JDBC）
 
 | 框架 | 触发条件 |
 |------|----------|
-| MyBatis | `resultType="java.util.Map"` 或自动映射 Object 字段 |
-| Hibernate/JPA | `@Column` 映射 Object/byte[] 类型字段 |
-| Spring JdbcTemplate | `queryForList()` / `queryForMap()` |
+| MyBatis | `resultType="java.lang.Object"`（单列），或实体含 `Object` 字段且显式注册 `ObjectTypeHandler` |
+| Hibernate/JPA | 默认路径（`@Column` 映射 `Object`/`byte[]`）不触发，需特殊 Object 映射 |
+| Spring JdbcTemplate | `queryForList()` / `queryForMap()`（无条件触发） |
+| jDBI | `mapToMap()`（无条件触发） |
 | 原生 JDBC | `ResultSet.getObject()` |
 
-只需 `autoDeserialize=true`，ORM 执行任意 SELECT 即可触发。
+> ⚠ **重要**：能否触发取决于 ORM 是否把结果当作真正的 `java.lang.Object`，而非 BLOB 列本身。
+> - Spring `queryForList`/`queryForMap`、jDBI `mapToMap()` 内部写死 `rs.getObject()`，无条件触发。
+> - MyBatis 默认（`resultType="map"`、实体 `Object` 字段）会按列类型推断成 `byte[]`，走 `getBytes()`，**不触发**；只有单列 `resultType="Object"` 或显式注册 `ObjectTypeHandler` 才触发。
+> - Hibernate 默认把 BLOB 当二进制（`getBytes()`/`getBlob()`），**不触发**。
 
 ## 构建
 

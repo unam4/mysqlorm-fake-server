@@ -15,8 +15,14 @@ import java.util.PriorityQueue;
  * ═══════════════════════════════════════════════════════════════
  * 【工具定位】
  *   本工具专门针对 MySQL Connector/J 8.0.20 ~ 8.1.x 版本，利用 ORM 框架
- *   （MyBatis、Hibernate、Spring JDBC 等）执行查询时自动调用 rs.getObject()
+ *   （MyBatis、Hibernate、Spring JDBC 等）执行查询时调用 rs.getObject()
  *   的特性，结合 autoDeserialize=true 配置触发 Java 反序列化漏洞实现 RCE。
+ *
+ *   注意：并非所有 ORM 都会无条件调用 rs.getObject()。实测结论：
+ *   - Spring JdbcTemplate 的 queryForList()/queryForMap() 无条件调用 getObject()
+ *   - MyBatis 默认（resultType=map、实体 Object 字段）把 BLOB 当 byte[] 走 getBytes()，
+ *     仅单列 resultType="Object" 或显式注册 ObjectTypeHandler 时才调用 getObject()
+ *   - Hibernate 默认走 getBytes()/getBlob()，不触发
  *
  *   与传统 FakeMySQLServer（依赖 interceptor 参数连接即触发）不同，本工具
  *   模拟完整的 MySQL 协议交互，在 ORM 业务查询阶段注入恶意 BLOB 数据，
@@ -54,11 +60,14 @@ import java.util.PriorityQueue;
  *
  * 【触发场景】
  *   任何使用 ORM/JDBC 框架执行查询并调用 rs.getObject() 的场景:
- *   - MyBatis:          resultType="java.util.Map" 或自动映射 Object 字段
- *   - Hibernate/JPA:    @Column 映射 Object/byte[] 类型字段
- *   - Spring JdbcTemplate: queryForList() / queryForMap()
+ *   - Spring JdbcTemplate: queryForList() / queryForMap()（唯一无条件触发）
+ *   - MyBatis:          resultType="Object"（单列）或实体 Object 字段
+ *                       + 显式注册 ObjectTypeHandler（默认 resultType=map 不触发）
  *   - 原生 JDBC:        ResultSet.getObject()
- *   只需 autoDeserialize=true，ORM 执行任意 SELECT 即可触发
+ *   - Hibernate/JPA:    默认走 getBytes()/getBlob()，不触发
+ *
+ *   注意：MyBatis/Hibernate 默认把 BLOB 列推断为 byte[] 走 getBytes()，
+ *   绕过 autoDeserialize，需特定写法才触发。
  *
  * 【使用方法】
  *   方式1: 指定 base64 编码的序列化数据（完全可控）

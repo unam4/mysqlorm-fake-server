@@ -455,26 +455,23 @@ sqlSession.selectList("queryData")
 
 #### MyBatis 中触发 `getObject()` 的写法
 
+> ⚠ **实测结论（Connector/J 8.0.33）**：MyBatis 默认路径**不触发**，因为自动映射按列元数据把 BLOB 推断成 `byte[]`，走 `getBytes()` 绕过反序列化。只有显式把结果当作 `java.lang.Object` 时才走 `ObjectTypeHandler → getObject()`。
+
 ```java
-// 写法1: resultType="map" (最常见，最危险)
-@Select("SELECT * FROM data")
-List<Map<String, Object>> queryAll();
+// 写法1（可触发）: resultType="Object"，SQL 仅返回单列
+// 需显式注册 ObjectTypeHandler（或配置文件中声明 typeHandler）
+@Select("SELECT * FROM data")  // 实际 SQL 应为单列
+Object queryOne();
 
-// 写法2: 实体类含 Object 属性
+// 写法2（可触发）: 实体含 Object 字段 + 显式注册 ObjectTypeHandler
 public class DataEntity {
-    private Object payload;  // ← ObjectTypeHandler → getObject()
+    private Object payload;
 }
-
-// 写法3: MyBatis-Plus 的 selectMaps()
-List<Map<String, Object>> list = mapper.selectMaps(wrapper);
-
-// 写法4: @MapKey 注解
-@MapKey("id")
-@Select("SELECT * FROM data")
-Map<Integer, Map<String, Object>> queryMap();
+// 关键：必须 cfg.getTypeHandlerRegistry().register(Object.class, new ObjectTypeHandler());
+// 否则自动映射仍按列类型推断为 byte[]，不触发
 ```
 
-#### TypeHandler 调用链
+#### TypeHandler 调用链（仅当显式使用 ObjectTypeHandler 时）
 
 ```java
 // org.apache.ibatis.type.ObjectTypeHandler
@@ -486,11 +483,13 @@ public class ObjectTypeHandler extends BaseTypeHandler<Object> {
 }
 ```
 
-**MyBatis 使用 `ObjectTypeHandler` 的条件**：
-1. `resultType="java.util.Map"` → 所有列使用 ObjectTypeHandler
-2. `resultType="java.lang.Object"` → 所有列
-3. 实体类中 `Object`/`Serializable` 类型属性
-4. 未注册 TypeHandler 的列类型 → 回退到 ObjectTypeHandler
+**MyBatis 真正走 `ObjectTypeHandler` 的条件**：
+1. `resultType="java.lang.Object"`（单列查询）且已注册 `ObjectTypeHandler`
+2. 实体类 `Object`/`Serializable` 属性 + 显式注册 `ObjectTypeHandler`
+
+**以下写法不触发（已被实测推翻）**：
+- `resultType="java.util.Map"` / `selectMaps()` / `@MapKey`：Map 泛型 value 运行时被擦除，MyBatis 按列 `getColumnClassName()` 推断为 `byte[]` → `getBytes()`
+- 实体类 `Object` 属性（未注册 `ObjectTypeHandler`）：自动映射走 `UnknownTypeHandler` → 推断为 `byte[]`
 
 #### 不会触发的写法
 
@@ -505,6 +504,10 @@ public class SysUser {
 
 @Select("SELECT * FROM sys_user")
 List<SysUser> selectAll();  // ← 不触发
+
+// 安全：resultType="map" 也不触发（BLOB 列被推断为 byte[]）
+@Select("SELECT * FROM data")
+List<Map<String, Object>> queryAll();  // ← 不触发，实测 valueClass=[B
 ```
 
 ---
@@ -536,13 +539,16 @@ public Object getObject(int columnIndex) throws SQLException {
 │    ❌ query(RowMapper)   → 取决于 RowMapper 实现                    │
 │                                                                     │
 │  MyBatis:                                                           │
-│    ✅ resultType="map"   → ObjectTypeHandler → getObject()          │
-│    ✅ Object 类型属性    → ObjectTypeHandler → getObject()          │
-│    ✅ selectMaps()       → ObjectTypeHandler → getObject()          │
-│    ❌ 明确类型实体类     → 对应 TypeHandler → getString()/getLong()  │
+│    ✅ resultType="Object"(单列+注册handler) → ObjectTypeHandler →   │
+│       getObject()                                                   │
+│    ✅ Object 属性 + 显式注册 ObjectTypeHandler → getObject()        │
+│    ❌ resultType="map"  → 推断 byte[] → getBytes()（不触发）        │
+│    ❌ selectMaps()      → 推断 byte[] → getBytes()（不触发）        │
+│    ❌ Object 属性(默认) → UnknownTypeHandler → getBytes()（不触发） │
+│    ❌ 明确类型实体类    → 对应 TypeHandler → getString()/getLong()  │
 │                                                                     │
 │  MyBatis-Plus:                                                      │
-│    ✅ selectMaps()       → ObjectTypeHandler → getObject()          │
+│    ❌ selectMaps()       → 推断 byte[] → getBytes()（不触发）       │
 │    ❌ selectList()       → 取决于实体类属性类型                      │
 │                                                                     │
 └─────────────────────────────────────────────────────────────────────┘
@@ -737,7 +743,7 @@ socketFactory\s*=.*NamedPipeSocketFactory
 1. **MySQL JDBC 反序列化是一个持续演进的攻击面**：从 5.1.x 到 8.0.33，利用方式不断变化但威胁始终存在
 2. **NamedPipe 落地文件实现不出网利用**：通过上传恶意 MySQL 协议流文件 + `NamedPipeSocketFactory`，无需目标出网即可在 `getConnection()` 阶段触发 RCE
 3. **8.0.20 的修复只是"半修复"**：封堵了 `getConnection()` 阶段的自动触发，但 `autoDeserialize` 功能本身未被移除
-4. **ORM 框架成为新的触发器**：MyBatis 的 `ObjectTypeHandler`、Spring JDBC 的 `ColumnMapRowMapper` 都会自动调用 `getObject()`
+4. **ORM 框架成为新的触发器，但能力不对等**：Spring JDBC 的 `ColumnMapRowMapper`（`queryForList`/`queryForMap`）无条件调用 `getObject()`；MyBatis 默认把 BLOB 当 `byte[]` 走 `getBytes()`，仅在单列 `resultType="Object"` 或实体 `Object` 字段显式注册 `ObjectTypeHandler` 时才调用 `getObject()`；Hibernate 默认同样走 `getBytes()`/`getBlob()` 不触发
 5. **UReport2 是典型的受影响应用**：设计器无认证 + 可配置任意 JDBC URL + 内部使用 `queryForList()` = 完美攻击链
 6. **攻击面广泛**：任何允许用户配置数据源的应用（报表系统、数据平台、低代码平台）都可能受影响
 
